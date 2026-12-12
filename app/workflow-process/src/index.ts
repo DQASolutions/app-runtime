@@ -23,6 +23,21 @@ export type { BusinessWorkflow, FollowUpRunner } from './conductor.js'
 export { checkTransition, matchesFrom, latestApprovalDecision, factGates } from './decide.js'
 export { ProcessError, targetIdParam, makeLoader, KNOWN_TRANSITION_KEYS } from './load.js'
 export { findOpenGates, describeOpenGate, checkDecisionShape } from './gates.js'
+
+/*
+  THE CONFIGURATION LAYER — what an administrator changes in a process without changing code: switch an
+  existing step off, hand it to another role, add a condition, let it run by itself. See `overlay.ts`.
+  No configuration directory, or an empty one = exactly today's behaviour.
+*/
+export {
+  OVERLAY_STEP_KEYS, applyOverlays, diffOverlays, isEnabled, overlayHash, parseOverlay, readOverlayFiles, validateOverlays,
+} from './overlay.js'
+export type {
+  OverlayChange, OverlayDiagnostic, Overlaid, ProcessOverlay, StepOverlay, StepPolicy, ValidateOptions,
+} from './overlay.js'
+export { CONDITION_OPS, conditionHolds, describeCondition, firstUnmet, isPreset } from './conditions.js'
+export type { Condition, ConditionOp, ConditionPreset, ConditionPresets, FieldCondition, PresetCondition } from './conditions.js'
+export type { LoaderOverlay } from './load.js'
 export type { OpenGate, DecisionFault } from './gates.js'
 export type { ExtraCheck,
   Facts, FactGate, Hooks, Offer, ParamRefusal, Process, Record_, Session, StepResult, Transition, Verdict,

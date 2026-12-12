@@ -8,6 +8,7 @@ import { readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import yaml from 'js-yaml'
 import { expandDecisionKeys } from './decision-vocabulary.js'
+import { applyOverlays, readOverlayFiles, validateOverlays, overlayHash, type ValidateOptions } from './overlay.js'
 import type { Process, Transition } from './types.js'
 
 export class ProcessError extends Error {
@@ -21,18 +22,32 @@ export class ProcessError extends Error {
   }
 }
 
+/** The configuration layer as the loader sees it — see `overlay.ts`. All optional. */
+export interface LoaderOverlay extends ValidateOptions {
+  dirs(): string[]
+  /** Called when a configuration changes a `to` and nobody can write the state — see `Hooks.writeState`. */
+  canWriteState?: boolean
+}
+
 /**
- * Load every declared process, once.
+ * Load every declared process, once — with the configuration layer merged in when there is one.
  *
  * Cached for the life of the process: declarations do not change while running.
  * Editing a YAML means restarting — say so out loud rather than let someone lose
- * an afternoon wondering why their new step is invisible.
+ * an afternoon wondering why their new step is invisible. The same holds for a
+ * configuration file: applying one restarts the process (the app's `apply` does).
+ *
+ * ⛔ A configuration that does not validate STOPS LOADING. Running half of it, or running
+ *    without it while the administrator believes it applied, are both worse than not starting:
+ *    the person who applied it is told now, with the file and the step, instead of finding out
+ *    from an officer whose button vanished.
  */
-export function makeLoader(declarationDirs: () => string[]) {
+export function makeLoader(declarationDirs: () => string[], overlay?: LoaderOverlay) {
   let cache: Process[] | null = null
+  let base: Process[] | null = null
+  let version: { hash: string; files: string[] } | null = null
 
-  function loadProcesses(): Process[] {
-    if (cache) return cache
+  function loadBase(): Process[] {
     const processes: Process[] = []
     for (const dir of declarationDirs()) {
       for (const name of readdirSync(dir).sort()) {
@@ -46,8 +61,44 @@ export function makeLoader(declarationDirs: () => string[]) {
         })
       }
     }
-    cache = processes
+    return processes
+  }
+
+  function loadProcesses(): Process[] {
+    if (cache) return cache
+    base = loadBase()
+    const dirs = overlay?.dirs() ?? []
+    const { overlays, files } = readOverlayFiles(dirs)
+    if (!overlays.length) {
+      version = null
+      cache = base
+      return cache
+    }
+    const errors = validateOverlays(base, overlays, overlay ?? {}).filter((d) => d.level === 'error')
+    if (!overlay?.canWriteState && overlays.some((o) => o.steps.some((st) => st && Object.prototype.hasOwnProperty.call(st, 'to')))) {
+      errors.push({ level: 'error', file: '', message: 'Cấu hình đổi chặng đến (`to`) nhưng app chưa nối `writeState` — không ghi được chặng theo cấu hình' })
+    }
+    if (errors.length) {
+      throw new ProcessError(
+        `Tệp cấu hình quy trình không hợp lệ — chưa áp dụng:\n${errors.map((e) => `  · ${[e.file, e.process, e.action, e.key].filter(Boolean).join(' › ')}: ${e.message}`).join('\n')}`,
+        { code: 'CONFIG_INVALID', diagnostics: errors },
+      )
+    }
+    version = { hash: overlayHash(files), files: files.map((f) => f.file) }
+    cache = applyOverlays(base, overlays)
     return cache
+  }
+
+  /** The declarations as developers wrote them, before configuration — for diffing and audit. */
+  function baseProcesses(): Process[] {
+    loadProcesses()
+    return base ?? []
+  }
+
+  /** The configuration in force: its fingerprint and files, or null when there is none. */
+  function configVersion(): { hash: string; files: string[] } | null {
+    loadProcesses()
+    return version
   }
 
   /** Which step is this action, and which process owns it. */
@@ -64,7 +115,7 @@ export function makeLoader(declarationDirs: () => string[]) {
     const out: Array<{ process: Process; transition: Transition }> = []
     for (const p of loadProcesses()) {
       for (const t of p.transitions ?? []) {
-        if (t.auto?.after === actionName) out.push({ process: p, transition: t })
+        if (t.auto?.after === actionName && t.enabled !== false) out.push({ process: p, transition: t })
       }
     }
     return out
@@ -73,9 +124,11 @@ export function makeLoader(declarationDirs: () => string[]) {
   /** Forget the cache — tests that write declarations on the fly need this. */
   function reload(): void {
     cache = null
+    base = null
+    version = null
   }
 
-  return { loadProcesses, findTransition, followUpsAfter, reload }
+  return { loadProcesses, baseProcesses, configVersion, findTransition, followUpsAfter, reload }
 }
 
 /**

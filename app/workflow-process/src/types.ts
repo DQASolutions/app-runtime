@@ -12,6 +12,8 @@
 // transaction with an event on the ledger. None of that fits a DAG walked once.
 
 import type { ReadersDecl, TaskDecl } from './task-vocabulary.js'
+import type { Condition, ConditionPresets } from './conditions.js'
+import type { Overlaid, StepPolicy } from './overlay.js'
 
 /** One fact gate: a property that must (or must not) be set, and what to tell a person who is blocked. */
 export interface FactGate { property: string; message: string }
@@ -164,6 +166,28 @@ export interface Transition {
    * field. Absent = undeclared, never a default. See `task-vocabulary.ts`.
    */
   task?: TaskDecl
+  /*
+    Set by the configuration layer (`overlay.ts`), never written in a declaration by hand — the
+    validator of declarations knows none of them, so a developer writing one gets told.
+  */
+  /** `false` = switched off by configuration: not offered, refused if called. Absent = on. */
+  enabled?: boolean
+  /** Extra condition, AND of simple conditions — see `conditions.ts`. */
+  when?: Condition[]
+  /** Message when `when` does not hold. */
+  whenMessage?: string
+  /** Runs by itself once `autoCondition` holds — after any step on the record, and on the app's clock. */
+  autoWhen?: boolean
+  /**
+   * For a self-running step, the file's `when` is the condition to RUN BY ITSELF — not a gate on people.
+   * "Sheets up to 1,000,000 approve themselves; larger ones wait for the approver" needs the approver's
+   * own click to stay open when the condition is false. A gate on people is a step without `auto`.
+   */
+  autoCondition?: Condition[]
+  /** Working-day deadline. The engine does not read it; the app's queues do. Listed so the overlay can type it. */
+  deadline?: { workingDays?: number; [key: string]: unknown }
+  /** What the configuration layer changed on this step, and from which file. */
+  overlaid?: Overlaid
 
   [key: string]: unknown
 }
@@ -374,6 +398,58 @@ export interface Hooks {
     params: Record<string, unknown>
     args: Record<string, unknown>
   }): Promise<void> | void
+
+  // ── The configuration layer (`overlay.ts`). All optional: an app without them runs as before. ──
+
+  /** Directories holding configuration files (`<process>.yaml`). Missing directories are fine. */
+  overlayDirs?(): string[]
+  /** The catalogue — what may be configured on a step. See `StepPolicy`. */
+  overlayPolicy?(process: Process, transition: Transition): StepPolicy | undefined
+  /** Fields of an entity a `when` may name, with their kind. */
+  overlayFields?(entity: string): Record<string, { type?: string }> | null | undefined
+  /** Role codes a step may be handed to besides the process's own role keys. See `ValidateOptions.roleCodes`. */
+  overlayRoleCodes?(process: Process): readonly string[]
+  /** Presets a `when` may name — `{ preset: overdue }` — and what each means for a record. */
+  conditionPresets?: ConditionPresets
+  /**
+   * Write the state a configuration moved a step to (`to:` in the overlay).
+   *
+   * ⭐ The engine itself never writes the state: a step's write effect does, with a literal the developer
+   *    wrote next to the declaration. When configuration changes `to`, that literal is wrong, and the
+   *    engine calls this right after the effect, in the same unit of work, to put the configured state.
+   *    Required as soon as any overlay changes a `to` — loading refuses otherwise.
+   */
+  writeState?(input: {
+    session: Session
+    process: Process
+    transition: Transition
+    id: string
+    state: string
+    uow?: unknown
+  }): Promise<void>
+  /**
+   * Run `fn` in one unit of work — so a step and what the engine writes next to it (the configured state,
+   * the version stamp) land together. Used only when there is such a write and the caller did not pass a
+   * `uow` of its own.
+   */
+  withUnitOfWork?<T>(session: Session, fn: (uow: unknown) => Promise<T>): Promise<T>
+  /**
+   * Record, next to a step that has just been written, WHICH CONFIGURATION it ran under.
+   *
+   * ⭐ Why the engine calls it and the app does not do it itself: the engine is the one place every step
+   *    of every process goes through. A stamp written by each process's own code is a stamp some process
+   *    forgets. Called right after the step's write effect, in the same unit of work, with the id of the
+   *    record the step wrote and the configuration in force (`null` = the declarations as shipped).
+   *    What is stored, and whether to store it again when nothing changed, is the app's business.
+   */
+  stampStep?(input: {
+    session: Session
+    process: Process
+    transition: Transition
+    id: string
+    config: { hash: string; files: string[] } | null
+    uow?: unknown
+  }): Promise<void>
 }
 
 /** A parameter that breaks its declaration — what `checkParams` returns. */

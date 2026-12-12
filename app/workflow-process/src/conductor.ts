@@ -20,6 +20,8 @@
 
 import { makeLoader, ProcessError, targetIdParam } from './load.js'
 import { checkTransition, latestApprovalDecision, matchesFrom } from './decide.js'
+import { isEnabled } from './overlay.js'
+import { firstUnmet } from './conditions.js'
 import type {
   Facts, Hooks, Offer, Process, Record_, Session, StepResult, Transition,
 } from './types.js'
@@ -57,7 +59,20 @@ async function unwrapGuard<T>(fn: () => Promise<T>): Promise<T> {
 export type FollowUpRunner = (session: Session, params: Record<string, unknown>) => Promise<{ id?: string } | void>
 
 export function createBusinessWorkflow(hooks: Hooks) {
-  const { loadProcesses, findTransition, followUpsAfter, reload } = makeLoader(hooks.declarationDirs)
+  const { loadProcesses, baseProcesses, configVersion, findTransition, followUpsAfter, reload } = makeLoader(
+    hooks.declarationDirs,
+    hooks.overlayDirs
+      ? {
+          dirs: () => hooks.overlayDirs?.() ?? [],
+          ...(hooks.overlayPolicy ? { policy: hooks.overlayPolicy } : {}),
+          ...(hooks.overlayFields ? { fields: hooks.overlayFields } : {}),
+          ...(hooks.conditionPresets ? { presets: Object.keys(hooks.conditionPresets) } : {}),
+          ...(hooks.overlayRoleCodes ? { roleCodes: hooks.overlayRoleCodes } : {}),
+          canWriteState: Boolean(hooks.writeState),
+        }
+      : undefined,
+  )
+  const presets = hooks.conditionPresets ?? {}
 
   // A consequence step needs a domain function to carry it out. Domains register
   // their own; this engine must never learn any of their names.
@@ -104,7 +119,10 @@ export function createBusinessWorkflow(hooks: Hooks) {
       if (proc.entity !== entity) continue
       for (const t of proc.transitions ?? []) {
         if (!matchesFrom(t, status)) continue
-        const verdict = checkTransition(t, record, facts, hooks.extraChecks ?? [])
+        // Switched off by configuration: not offered at all — a greyed button for a step the
+        // administrator removed would only invite the question of how to switch it back on.
+        if (!isEnabled(t)) continue
+        const verdict = checkTransition(t, record, facts, hooks.extraChecks ?? [], presets)
         const needsRole = requiredRole(proc, t, record ?? null)
         out.push({
           action: t.action,
@@ -172,6 +190,13 @@ export function createBusinessWorkflow(hooks: Hooks) {
   ): Promise<StepResult> {
     const { process: proc, transition } = findTransition(actionName)
     const { ontology, ctx } = session
+
+    // ── 0. Switched off by configuration ────────────────────────────────────
+    // Before anything else, and before the role: the step is not part of this process as configured,
+    // for anybody. The screen no longer offers it; this is the door for whoever calls the API directly.
+    if (!isEnabled(transition)) {
+      throw new ProcessError(`Bước "${transition.label}" đã tắt theo cấu hình quy trình`, { code: 'STEP_DISABLED' })
+    }
 
     // ── 1. Role ─────────────────────────────────────────────────────────────
     // A self-running consequence has nobody pressing, so there is no role to
@@ -281,7 +306,7 @@ export function createBusinessWorkflow(hooks: Hooks) {
       facts.links ??= {}
       facts.links[rel] ??= (await ontology.neighbors(target.id, rel, ctx)).length
     }
-    const verdict = checkTransition(transition, target, facts, hooks.extraChecks ?? [])
+    const verdict = checkTransition(transition, target, facts, hooks.extraChecks ?? [], presets)
     if (!verdict.ready) {
       throw new ProcessError(`Không làm được bước này: ${verdict.notReady}`, {
         code: verdict.code,
@@ -306,9 +331,29 @@ export function createBusinessWorkflow(hooks: Hooks) {
       ? `${proc.sourceFile}#${actionName} · tự chạy sau ${session.auto.after}`
       : `${proc.sourceFile}#${actionName}`)
 
-    const events = await unwrapGuard(() =>
-      ontology.applyAction(
-        actionName, args, hooks.provenance({ sourceRef, confirmedBy: session.actor }), ctx, opts.uow))
+    // A configuration that moved this step's `to` (`overlaid.baseTo` set): the write effect still
+    // writes the state the developer wrote next to the declaration, so the configured state is put
+    // right after it, in the SAME unit of work — never a moment where the record stands in the old one.
+    const configuredTo = transition.overlaid?.baseTo !== undefined && transition.to ? transition.to : null
+    const write = async (uow: unknown) => {
+      const ev = await unwrapGuard(() =>
+        ontology.applyAction(
+          actionName, args, hooks.provenance({ sourceRef, confirmedBy: session.actor }), ctx, uow))
+      const id = (ev[0] as { aggregate?: string } | undefined)?.aggregate ?? (target?.id ?? null)
+      if (configuredTo && id) {
+        if (!hooks.writeState) throw new ProcessError('Cấu hình đổi chặng đến nhưng app chưa nối writeState', { code: 'CONFIG_INVALID' })
+        await hooks.writeState({ session, process: proc, transition, id, state: configuredTo, uow })
+      }
+      // The version stamp rides in the same unit of work as the step: a step on the ledger without the
+      // configuration it ran under is exactly the hole the stamp exists to close.
+      if (hooks.stampStep && id) {
+        await hooks.stampStep({ session, process: proc, transition, id, config: configVersion(), uow })
+      }
+      return ev
+    }
+    const events = (configuredTo || hooks.stampStep) && opts.uow === undefined && hooks.withUnitOfWork
+      ? await hooks.withUnitOfWork(session, write)
+      : await write(opts.uow)
 
     const result: StepResult = {
       action: actionName,
@@ -331,10 +376,59 @@ export function createBusinessWorkflow(hooks: Hooks) {
     // declare `after` on the root step instead, one level, visible.
     if (!session.auto) {
       const followUps = await runFollowUps(session, actionName, result)
-      if (followUps.length) result.followUps = followUps
+      const autos = result.id ? await runReadySteps(session, proc, result.id, actionName) : []
+      if (followUps.length || autos.length) result.followUps = [...followUps, ...autos]
     }
 
     return result
+  }
+
+  /**
+   * Steps configured to run by themselves (`auto: true` + `when`) that are ready on one record — run
+   * the first ready one. "First": two such steps leaving one state would race; the declaration order
+   * decides, and the validator warns about it.
+   *
+   * ⭐ After every step a person takes on the record (from `applyTransition`), and on the app's clock
+   *    (`sweepReadySteps`) for conditions that become true with time alone — "overdue".
+   */
+  async function runReadySteps(session: Session, proc: Process, id: string, after: string) {
+    const out: NonNullable<StepResult['followUps']> = []
+    const candidates = (proc.transitions ?? []).filter((t) => t.autoWhen && isEnabled(t))
+    if (!candidates.length) return out
+    const record = await session.ontology.get(id, session.ctx)
+    if (!record) return out
+    const status = record.data?.[proc.stateProperty]
+    for (const t of candidates) {
+      if (!matchesFrom(t, status)) continue
+      if (t.autoCondition?.length && firstUnmet(t.autoCondition, record, presets, {}, t.action)) continue
+      if (!checkTransition(t, record, {}, hooks.extraChecks ?? [], presets).ready) continue
+      const line = { action: t.action, label: t.label, because: 'đủ điều kiện cấu hình' }
+      try {
+        const done = await applyTransition(
+          { ...session, auto: { after } },
+          t.action,
+          { [targetIdParam(t, hooks.defaultTargetParam)]: id },
+        )
+        out.push({ ...line, ok: true, id: done.id ?? id })
+      } catch (err) {
+        const e = err as ProcessError
+        out.push({ ...line, ok: false, error: e.message, code: e.code ?? null })
+      }
+      break
+    }
+    return out
+  }
+
+  /** Run ready self-running steps over many records — the app's scheduler calls this. */
+  async function sweepReadySteps(session: Session, entity: string, records: Record_[], after = 'lịch hệ thống') {
+    const proc = loadProcesses().find((p) => p.entity === entity && (p.transitions ?? []).some((t) => t.autoWhen))
+    if (!proc) return []
+    const out: Array<{ id: string; steps: NonNullable<StepResult['followUps']> }> = []
+    for (const r of records) {
+      const steps = await runReadySteps(session, proc, r.id, after)
+      if (steps.length) out.push({ id: r.id, steps })
+    }
+    return out
   }
 
   class CaseConductor {
@@ -378,7 +472,10 @@ export function createBusinessWorkflow(hooks: Hooks) {
     availableActions,
     registerFollowUp,
     followUpsAfter,
+    sweepReadySteps,
     loadProcesses,
+    baseProcesses,
+    configVersion,
     findTransition,
     reload,
   }

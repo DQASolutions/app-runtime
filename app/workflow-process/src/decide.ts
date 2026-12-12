@@ -6,6 +6,7 @@
 // call. Every predicate a step is judged by lives here, and both directions ask
 // this module.
 
+import { describeCondition, firstUnmet, isPreset, type ConditionPresets } from './conditions.js'
 import type { ExtraCheck, FactGate, Facts, Record_, Transition, Verdict } from './types.js'
 
 const READY: Verdict = { ready: true, notReady: null, notReadyKind: null, code: null }
@@ -61,6 +62,8 @@ export function checkTransition(
   record: Record_ | null | undefined,
   facts: Facts = {},
   extra: ExtraCheck[] = [],
+  /** Presets a configured `when` may name — the domain's. Absent: a preset condition never holds. */
+  presets: ConditionPresets = {},
 ): Verdict {
   // A prerequisite must be done — or must NOT have been done yet.
   //
@@ -110,6 +113,22 @@ export function checkTransition(
       if (Boolean(record?.data?.[spec.property]) !== wanted) {
         held = { ready: false, notReady: spec.message, notReadyKind: kind, code, property: spec.property }
         break
+      }
+    }
+  }
+
+  // A condition an administrator configured (`when:` in the configuration layer). It only ever ADDS
+  // a refusal — it cannot lift a gate the declaration or the domain put there, which is what keeps a
+  // configuration file from switching a control off. "Not yet": the record can still come to satisfy it.
+  if (!held && transition.when?.length) {
+    const unmet = firstUnmet(transition.when, record, presets, facts as Record<string, unknown>, transition.action)
+    if (unmet) {
+      held = {
+        ready: false,
+        notReady: transition.whenMessage ?? `Chưa đủ điều kiện: ${describeCondition(unmet)}`,
+        notReadyKind: 'waiting',
+        code: 'CONDITION_UNMET',
+        ...(isPreset(unmet) ? {} : { property: unmet.field }),
       }
     }
   }
